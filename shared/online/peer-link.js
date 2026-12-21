@@ -712,13 +712,13 @@ export class PeerLink {
     const ch = this.fast;
     // show the partner that our end of the fast channel is open (see fastProven)
     if (ch && ch.readyState === 'open' && !fastProven.has(ch)) this.transmitFast(ch, { t: 'hb', a: this.rxN });
-    this.sendLinkMessage({ t: 'hb', a: this.rxN, s: Math.round(now() * 10) / 10 });
+    this.sendLinkMessage({ t: 'hb', a: this.rxN, s: Math.floor(now() * 10) / 10 });
   }
 
   onHeartbeat(msg) {
     if (isInt(msg.a)) this.ack(msg.a);
     if (isFiniteNumber(msg.s)) this.sendLinkMessage({ t: 'hb', a: this.rxN, e: msg.s });
-    if (isFiniteNumber(msg.e)) this.sampleRtt(now() - msg.e);
+    if (isFiniteNumber(msg.e)) this.sampleRtt(Math.max(0, now() - msg.e)); // our own stamp, rounded down
   }
 
   sampleRtt(ms) {
