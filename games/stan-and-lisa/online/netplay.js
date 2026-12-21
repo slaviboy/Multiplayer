@@ -371,10 +371,13 @@ function onConnected(info) {
   }
   // Both pages kept running: nothing was lost, carry on where we are.
   if (info.resumed) return backFromAway();
+  // A new pairing (a page was opened again): start-of-level handshakes from before don't count.
   unpauseForAway();
+  S.pendingGo = -1;
+  S.guestReadySeq = -1;
   if (S.role !== 'host') return undefined; // the host's setup message completes the handshake
   send({ t: 'setup', hostChar: S.hostChar });
-  return partnerReady(info.reconnect);
+  return partnerReady();
 }
 
 function onError(info) {
@@ -398,7 +401,7 @@ function onError(info) {
   });
 }
 
-function partnerReady(reconnect) {
+function partnerReady() {
   S.awayShown = false;
   S.lobby.characters = characterList();
   S.lobby.showConnected(S.myMain);
@@ -407,11 +410,11 @@ function partnerReady(reconnect) {
   updateHud();
   updateBanner();
   if (S.role !== 'host') return;
-  // Bring the guest to where the host is.
+  // Bring the guest to where the host is. (A guest that was in a level with an
+  // earlier host page goes back to the map; one that just joined isn't in a level.)
   const g = S.game;
   if (g.state.current === 'level' && g.level && g.level.levelData) hostStartLevel(g.level.levelData);
-  else if (g.state.current === 'endGame' && S.lastLevelData) send({ t: 'menu' });
-  else if (reconnect) send({ t: 'menu' });
+  else send({ t: 'menu' });
 }
 
 /** The partner has been silent or gone for a few seconds: pause and say so. */
@@ -548,12 +551,11 @@ function onMessage(m) {
 
   switch (m.t) {
     case 'setup': {
-      const first = S.hostChar === null || !S.myMain;
       S.hostChar = m.hostChar;
       S.myMain = other(m.hostChar);
       S.otherMain = m.hostChar;
       S.invites.saveGuest(S.secret, { token: S.token, hostChar: S.hostChar });
-      partnerReady(!first);
+      partnerReady();
       break;
     }
     case 'level': {

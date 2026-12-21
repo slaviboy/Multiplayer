@@ -366,7 +366,12 @@ export class PeerLink {
   onPeerLeave(peerId) {
     this.peers.delete(peerId);
     this.helloAt.delete(peerId);
-    if (peerId === this.partnerId) this.toAway({});
+    if (peerId !== this.partnerId) return;
+    this.toAway({});
+    // Trystero's Nostr signalling doesn't announce again after a disconnect, so a
+    // partner whose connection broke would wait for the next scheduled announce.
+    lastAttemptAt = -Infinity;
+    this.rejoin('the connection to the partner closed');
   }
 
   onJoinError(room, details) {
@@ -577,11 +582,12 @@ export class PeerLink {
     this.partnerId = peerId;
     this.partnerLocal = !!msg.local;
     if (duplicate) {
-      // the guest we're playing with said hello again (it went quiet, or rebuilt its
-      // side): same game, carry on; resend what it hasn't confirmed if that's overdue
+      // the guest we're playing with said hello again (its connection broke, or it
+      // went quiet): same game, carry on. It drops what arrives before this welcome,
+      // so send again what it hasn't confirmed.
       this.ack(msg.rx);
       this.sendTo(peerId, this.welcomeMessage(true));
-      this.resendUnacked(now());
+      this.flushOutbox();
       return;
     }
     const resumed =
@@ -636,6 +642,7 @@ export class PeerLink {
   }
 
   connected(info) {
+    lastAttemptAt = -Infinity; // that attempt is over: a later rejoin needn't wait for it
     this.everConnected = true;
     this.stalled = false;
     this.failedAttempts = 0;
