@@ -17,12 +17,29 @@ its own folder under `games/`.
 3. Send the link, or let your friend scan the QR code. They get the other character.
 4. Chat with the 💬 button or Enter; messages and emojis appear above your character.
 
+On a phone, come back to the game after sending the link and keep it on screen until
+your friend has joined: phones pause pages in the background.
+
+**If something goes wrong:**
+
+- Either player can close the tab and open the same link again, or reload: they get
+  their seat back. The browser that made the invite is the host again. **Play online**
+  offers your last link again for two hours; **New link** makes a fresh one.
+- When the connection drops, the game shows "Reconnecting…", pauses after a few
+  seconds, and carries on where it was once the connection is back.
+- Someone else who opens the link while two people are playing waits; they get the
+  seat if it frees up.
+
 There is no game server. The two browsers connect directly over WebRTC using
 [Trystero](https://github.com/dmotz/trystero); public Nostr relays are only used to
 find each other. The invite secret is in the link's `#` part, so it never reaches a
-web server, and it encrypts the connection handshake. If a network blocks direct
-connections the game says so; trying another network (for example mobile data)
-usually helps.
+web server, and it encrypts the connection handshake.
+
+Some networks, mobile data in particular, give every connection its own public
+address. Two such networks can't connect directly, and the game says so (naming this
+device's network when it can tell). Switching one of the devices to Wi-Fi usually
+helps. A TURN relay would connect them too: there is a slot for one in
+[`shared/online/ice.js`](shared/online/ice.js), which explains how to fill it.
 
 ## Repository layout
 
@@ -97,7 +114,7 @@ builds `_site/` and publishes it. One setting on GitHub, made once:
 2. Add an entry to `games.json` (unique `id`, `title`, `path`, `description`,
    optional `thumbnail`, `players`, `online`, `tags`).
 3. For online play, reuse `shared/online/` (see how `games/stan-and-lisa/online/netplay.js`
-   uses `PeerLink`, `Lobby` and `Chat`).
+   uses `PeerLink`, `InviteStore`, `Lobby` and `Chat`).
 4. `npm run check`, then commit.
 
 All games share one origin on GitHub Pages, so they share `localStorage`; prefix
