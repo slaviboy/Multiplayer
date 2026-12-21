@@ -59,7 +59,7 @@ test('host invites, a phone joins, they pick teams and play in sync, then a rema
         p.waitForFunction(() => window.__online && window.__online.connected && Phaser.GAMES[0].state.current === 'randomstate', null, { timeout: 60000 }),
       ),
     );
-    assert.equal(await guest.evaluate(() => location.hash), '', 'secret removed from the address bar');
+    assert.equal(await guest.evaluate(() => location.hash), new URL(link).hash, 'the invite stays in the address bar');
 
     // --- the team screen: each side changes its own team, both see both
     await host.waitForTimeout(1200);

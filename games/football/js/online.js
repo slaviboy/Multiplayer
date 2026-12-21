@@ -15,14 +15,14 @@ import { createInvite, inviteUrl, isFiniteNumber, isInt, isShortString, parseInv
 import { PeerLink } from '../../../shared/online/peer-link.js';
 import { Lobby, translate } from '../../../shared/online/lobby.js';
 import { Chat } from '../../../shared/online/chat.js';
+import { InviteStore, clearInviteFromAddressBar, showInviteInAddressBar } from '../../../shared/online/invites.js';
 import { Lockstep } from './lockstep.js';
 import { DT, HEAD, MAX_INPUT, PLAYER_H, hashState } from './sim.js';
 import { STADIUMS } from './catalog.js';
 import { distinctKits, kitName, validKit } from './roster.js';
 
 const APP_ID = 'football';
-const SESSION_KEY = 'football:online';
-const SESSION_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+const REUSE_INVITE_MS = 2 * 60 * 60 * 1000; // "Play online" offers the last link again for this long
 const HASH_EVERY = 40; // ticks (one second)
 const MAX_CATCH_UP = 6; // ticks run in one frame after a wait
 const SIDES = ['left', 'right'];
@@ -36,8 +36,12 @@ export class Online {
     this.role = null;
     this.secret = null;
     this.token = null;
+    this.local = false; // guest: this browser hosts the invite in another tab (testing)
     this.inviteUrl = null;
+    this.reusedInvite = false;
     this.connected = false;
+    this.stalled = false; // connected, but nothing heard for a few seconds
+    this.invites = new InviteStore(APP_ID);
     this.myKit = null; // my outfit once I'm ready to play
     this.partnerKit = null; // theirs once they're ready
     this.matchNo = 0;
@@ -89,53 +93,48 @@ export class Online {
     return kit ? kitName(kit) : slot === this.me ? 'You' : 'Your friend';
   }
 
-  // ------------------------------------------------------------ sessions
+  // ------------------------------------------------------------ invites
 
-  saveSession() {
-    try {
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify({ role: this.role, secret: this.secret, token: this.token, at: Date.now() }));
-    } catch {
-      /* storage blocked: no resume after a reload */
-    }
-  }
-
-  loadSession() {
-    try {
-      const s = JSON.parse(sessionStorage.getItem(SESSION_KEY));
-      if (s && (s.role === 'host' || s.role === 'guest') && typeof s.secret === 'string' && Date.now() - s.at < SESSION_MAX_AGE_MS) return s;
-    } catch {
-      /* none */
-    }
-    return null;
-  }
-
-  clearSession() {
-    try {
-      sessionStorage.removeItem(SESSION_KEY);
-    } catch {
-      /* ignore */
-    }
-  }
-
-  /** At page load: join from an invite link, or pick up a session after a reload. */
+  /**
+   * At page load: an invite in the address bar is a friend's link, or ours after a
+   * reload or a reopened tab (shared/online/invites.js). Returns whether it took over.
+   */
   resume() {
     const invite = parseInvite(location.hash);
-    if (invite) {
-      history.replaceState(null, '', location.pathname + location.search);
-      this.startGuest(invite.secret);
-      return true;
-    }
-    const saved = this.loadSession();
-    if (saved && saved.role === 'host') {
+    if (!invite) return false;
+    this.invites.resolveRole(invite.secret).then((role) => this.resumeInvite(invite.secret, role));
+    return true;
+  }
+
+  resumeInvite(secret, role) {
+    const host = this.invites.host(secret);
+    if (role === 'host' && host) {
       this.myKit = this.api.kit;
-      this.startHost(saved);
-      return true;
+      this.startHost({ secret, token: host.token });
+      return;
     }
-    if (saved && saved.role === 'guest') {
-      this.startGuest(saved.secret, saved.token);
-      return true;
-    }
-    return false;
+    const guest = this.invites.guest(secret);
+    this.startGuest(secret, guest ? guest.token : null, !!host);
+  }
+
+  /** This tab now plays the invite: other tabs of this browser step aside, and the link stays in the address bar. */
+  claimInvite() {
+    this.invites.claim(this.secret, this.role);
+    this.invites.watch(() => this.playingElsewhere());
+    showInviteInAddressBar(this.secret);
+  }
+
+  /** Another tab of this browser, or another device with this seat, plays this invite now. */
+  playingElsewhere() {
+    const { secret, role } = this;
+    this.stop();
+    this.api.toMenu();
+    this.lobby.showError({
+      reason: 'replaced',
+      retryLabel: translate(lang(), 'play_here'),
+      onRetry: () => this.resumeInvite(secret, role),
+      onClose: () => this.leave(),
+    });
   }
 
   /** "Play online with a friend": pick a player, then invite. */
@@ -152,7 +151,8 @@ export class Online {
       onDone: (kit) => {
         this.api.kit = kit;
         this.myKit = kit;
-        this.startHost();
+        // the link sent a while ago still works: offer it again ("New link" for another)
+        this.startHost(this.invites.newestHost(REUSE_INVITE_MS));
       },
     });
   }
@@ -162,18 +162,40 @@ export class Online {
     this.role = 'host';
     this.secret = invite.secret;
     this.token = resume ? resume.token : null;
+    this.local = false;
     this.inviteUrl = inviteUrl(location.href, invite);
-    this.saveSession();
+    this.reusedInvite = !!resume;
+    this.invites.saveHost(this.secret, { token: this.token });
+    this.claimInvite();
     this.openLink();
     this.showWaiting();
-    this.lobby.showInvite({ url: this.inviteUrl, friendCharId: 'right', onCancel: () => this.leave() });
+    this.showInvite();
   }
 
-  startGuest(secret, token = null) {
+  showInvite() {
+    this.lobby.showInvite({
+      url: this.inviteUrl,
+      friendCharId: 'right',
+      onCancel: () => this.leave(),
+      onNewLink: this.reusedInvite
+        ? () => {
+            this.stop();
+            this.invites.release();
+            this.startHost();
+          }
+        : null,
+    });
+  }
+
+  /** `local`: this browser hosts the invite in another tab (testing). */
+  startGuest(secret, token = null, local = false) {
     this.role = 'guest';
     this.secret = secret;
     this.token = token;
-    this.saveSession();
+    this.local = local;
+    this.inviteUrl = inviteUrl(location.href, { secret });
+    this.invites.saveGuest(secret, { token });
+    this.claimInvite();
     this.openLink();
     this.api.screens.versus({ kits: [null, null], names: ['', ''], labels: ['Your friend', 'You'] });
     this.lobby.showJoining({ myCharId: 'right', onCancel: () => this.leave() });
@@ -182,12 +204,14 @@ export class Online {
   openLink() {
     if (this.link) this.link.close();
     this.connected = false;
+    this.stalled = false;
     const receive = (m) => (this.lag ? setTimeout(() => this.onMessage(m), this.lag) : this.onMessage(m));
     this.link = new PeerLink({
       appId: APP_ID,
       secret: this.secret,
       role: this.role,
       token: this.token,
+      local: this.local,
       onMessage: receive,
       onStatus: (status, info) => this.onStatus(status, info),
     });
@@ -197,21 +221,30 @@ export class Online {
     });
   }
 
-  /** Ends the online session and goes back to the menu. */
-  leave() {
+  /** Stops playing online in this tab; the invite stays remembered. */
+  stop() {
     if (this.link) this.link.close();
     this.link = null;
     this.connected = false;
-    this.role = this.secret = this.token = this.inviteUrl = null;
+    this.stalled = false;
     this.net = null;
-    this.partnerKit = null;
-    this.myKit = null;
-    this.clearSession();
+    this.invites.unwatch();
     this.lobby.close();
     this.lobby.hideHud();
     this.lobby.banner(null);
     this.chat.clear();
     this.chat.setEnabled(false);
+  }
+
+  /** Ends the online session and goes back to the menu. */
+  leave() {
+    this.stop();
+    this.invites.release();
+    clearInviteFromAddressBar();
+    this.role = this.secret = this.token = this.inviteUrl = null;
+    this.local = false;
+    this.partnerKit = null;
+    this.myKit = null;
     this.api.toMenu();
   }
 
@@ -226,10 +259,19 @@ export class Online {
   }
 
   onStatus(status, info = {}) {
+    if (this.lobby.linkEvent(status, info)) return;
+    if (status === 'stalled' || status === 'live') {
+      // the lockstep match waits by itself for the missing keys
+      this.stalled = status === 'stalled';
+      this.updateHud();
+      return;
+    }
     if (status === 'connected') {
       this.connected = true;
+      this.stalled = false;
       this.token = this.role === 'host' ? this.link.token : info.token || this.token;
-      this.saveSession();
+      if (this.role === 'host') this.invites.saveHost(this.secret, { token: this.token });
+      else this.invites.saveGuest(this.secret, { token: this.token });
       this.lobby.showConnected(SIDES[this.me]);
       // the online bar is small: just "Left" / "Right" there
       const full = this.lobby.characters;
@@ -251,16 +293,25 @@ export class Online {
       this.api.controls.releaseAll();
       this.lobby.showAway({ onLeave: () => this.leave() });
     } else if (status === 'error') {
+      if (info.reason === 'replaced') {
+        this.playingElsewhere();
+        return;
+      }
       if (this.connected) return;
-      const canRetry = this.role === 'guest' && info.reason !== 'full' && info.reason !== 'version';
+      const reason = info.reason;
+      let onRetry = null;
+      if (reason === 'version') onRetry = () => location.reload();
+      else if (reason === 'network')
+        onRetry = () => {
+          this.openLink();
+          if (this.role === 'host') this.showInvite();
+          else this.lobby.showJoining({ myCharId: 'right', onCancel: () => this.leave() });
+        };
+      // "full" keeps trying by itself: the match starts if the seat frees up
       this.lobby.showError({
-        reason: info.reason,
-        onRetry: canRetry
-          ? () => {
-              this.openLink();
-              this.lobby.showJoining({ myCharId: 'right', onCancel: () => this.leave() });
-            }
-          : null,
+        reason,
+        retryLabel: reason === 'version' ? translate(lang(), 'reload') : null,
+        onRetry,
         onClose: () => this.leave(),
       });
     }
@@ -269,7 +320,8 @@ export class Online {
   updateHud() {
     if (!this.link) return;
     const rtt = this.link.rtt;
-    this.lobby.setHudPing(this.connected ? rtt : null, !this.connected ? 'away' : rtt > 200 ? 'slow' : 'ok');
+    const state = !this.connected ? 'away' : this.stalled ? 'stalled' : rtt > 200 ? 'slow' : 'ok';
+    this.lobby.setHudPing(rtt, state);
   }
 
   /** Room the online bar needs above the scoreboard, in CSS pixels. */
