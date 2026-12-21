@@ -13,8 +13,11 @@
 // A lease says which tab of this browser is playing an invite right now, one per
 // role. The live tab renews it every couple of seconds. A tab that opens the link
 // while another tab of the same browser is the live host becomes the guest
-// instead, so testing with two tabs still works. When a newer tab takes the same
-// role, the older one steps aside ("continues in another tab").
+// instead, so testing with two tabs still works. A background tab can't renew
+// often, so its lease lasts longer; to tell such a tab from one the phone has
+// killed, the new tab asks over a BroadcastChannel, and only a running tab answers.
+// When a newer tab takes the same role, the older one steps aside ("continues in
+// another tab").
 //
 // Nothing here is secret beyond what the link already holds. Entries go away 12
 // hours after they were last used.
@@ -23,6 +26,7 @@ const MAX_AGE_MS = 12 * 60 * 60 * 1000;
 export const LEASE_RENEW_MS = 2000;
 const LEASE_TTL_MS = 6000; // a visible tab renews every 2 s
 const LEASE_TTL_HIDDEN_MS = 90_000; // background tabs' timers may run once a minute
+const PING_TIMEOUT_MS = 600;
 
 const randomTab = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
@@ -166,6 +170,44 @@ export class InviteStore {
     return 'host';
   }
 
+  /**
+   * Like roleFor, but when another tab of this browser holds the host lease, asks
+   * whether that tab still runs. One the phone killed in the background, or one
+   * frozen there, doesn't answer: then this tab hosts again (the old one steps aside
+   * if it ever wakes, as the newer claim wins).
+   */
+  async resolveRole(secret, timeoutMs = PING_TIMEOUT_MS) {
+    const role = this.roleFor(secret);
+    if (role === 'host' || !this.host(secret)) return role;
+    return (await this.ping(secret, 'host', timeoutMs)) ? 'guest' : 'host';
+  }
+
+  /** Whether a running tab of this browser plays `role` in `secret`. True when it can't ask. */
+  ping(secret, role, timeoutMs = PING_TIMEOUT_MS) {
+    if (typeof BroadcastChannel !== 'function') return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let ch;
+      try {
+        ch = new BroadcastChannel(this.key);
+      } catch {
+        resolve(true);
+        return;
+      }
+      const id = randomTab();
+      const done = (alive) => {
+        clearTimeout(timer);
+        ch.close();
+        resolve(alive);
+      };
+      const timer = setTimeout(() => done(false), timeoutMs);
+      ch.onmessage = (e) => {
+        const d = e.data;
+        if (d && d.a === 'alive' && d.id === id) done(true);
+      };
+      ch.postMessage({ q: 'alive?', id, secret, role });
+    });
+  }
+
   /** This tab now plays `role` in `secret`; the newest claim wins. */
   claim(secret, role) {
     const now = this.now();
@@ -223,7 +265,8 @@ export class InviteStore {
    */
   watch(onLost) {
     this.unwatch();
-    if (typeof window === 'undefined') return () => {};
+    this.answerPings();
+    if (typeof window === 'undefined') return () => this.unwatch();
     let done = false;
     const check = () => {
       if (done || !this.claimed) return;
@@ -246,14 +289,33 @@ export class InviteStore {
     window.addEventListener('pagehide', onHide);
     window.addEventListener('pageshow', onShow);
     document.addEventListener('visibilitychange', onVisible);
-    this.watchers = [
+    this.watchers.push(
       () => clearInterval(timer),
       () => window.removeEventListener('storage', onStorage),
       () => window.removeEventListener('pagehide', onHide),
       () => window.removeEventListener('pageshow', onShow),
       () => document.removeEventListener('visibilitychange', onVisible),
-    ];
+    );
     return () => this.unwatch();
+  }
+
+  /** Answers other tabs asking whether this one still plays its claim (see ping). */
+  answerPings() {
+    if (typeof BroadcastChannel !== 'function') return;
+    let ch;
+    try {
+      ch = new BroadcastChannel(this.key);
+    } catch {
+      return;
+    }
+    ch.onmessage = (e) => {
+      const d = e.data;
+      const c = this.claimed;
+      if (d && d.q === 'alive?' && c && d.secret === c.secret && d.role === c.role) {
+        ch.postMessage({ a: 'alive', id: d.id });
+      }
+    };
+    this.watchers.push(() => ch.close());
   }
 
   unwatch() {

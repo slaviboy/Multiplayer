@@ -6,7 +6,9 @@
 // is the Trystero `password`, so relays see neither the secret nor the
 // WebRTC offers.
 
-export const PROTOCOL_VERSION = 1;
+// 2: the guest says hello and the host answers (welcome / full / version);
+//    heartbeats, numbered reliable messages, a fast unordered channel.
+export const PROTOCOL_VERSION = 2;
 export const MAX_MESSAGE_BYTES = 16 * 1024;
 
 const SECRET_BYTES = 16;

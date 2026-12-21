@@ -141,3 +141,18 @@ test('broken stored data is ignored', () => {
   assert.equal(tab.roleFor('s1'), 'guest');
   assert.equal(tab.host('s2'), null);
 });
+
+test('a host tab that still runs keeps the role; one the phone killed gives it up', async () => {
+  const b = browser();
+  const old = b.tab('A', true); // in the background: its lease lasts 90 s
+  old.saveHost('s1', { char: 'fb', token: 'seat-token' });
+  old.claim('s1', 'host');
+  old.watch(() => {}); // answers other tabs while it runs
+  const reopened = b.tab('B');
+  assert.equal(reopened.roleFor('s1'), 'guest', 'the lease alone says another tab hosts');
+  assert.equal(await reopened.resolveRole('s1', 300), 'guest', 'and that tab answers');
+
+  old.unwatch(); // killed, or frozen: no answer
+  assert.equal(await reopened.resolveRole('s1', 100), 'host');
+  assert.equal(await browser().tab('F').resolveRole('s1', 100), 'guest', 'another browser never asks');
+});
