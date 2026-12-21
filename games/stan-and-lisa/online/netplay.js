@@ -15,14 +15,22 @@
 //   * a character's owner decides its deaths and diamond pickups.
 // Everything is done by patching the bundle's prototypes from outside through
 // RequireJS (`require('States/Level/Level')` etc.); init.js itself is untouched.
+//
+// The link (shared/online/peer-link.js) keeps game events (deaths, pickups, level
+// changes…) numbered and delivers each once, in order, even across a dropped
+// connection; the two streams go over a channel that never waits for a lost packet,
+// since a newer update replaces it anyway. While the partner is silent, their
+// characters stop; after 3 s the game pauses and says so, and when the connection
+// comes back the level carries on where it was. The invite (`#g=` in the address
+// bar, invites.js) lets either player close the tab and open the link again.
 import { createInvite, inviteUrl, parseInvite, isBool, isFiniteNumber, isInt } from '../../../shared/online/protocol.js';
 import { PeerLink } from '../../../shared/online/peer-link.js';
 import { Lobby, translate } from '../../../shared/online/lobby.js';
 import { Chat } from '../../../shared/online/chat.js';
+import { InviteStore, clearInviteFromAddressBar, showInviteInAddressBar } from '../../../shared/online/invites.js';
 
 const APP_ID = 'stan-and-lisa';
-const SESSION_KEY = 'stan-and-lisa:online';
-const SESSION_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+const REUSE_INVITE_MS = 2 * 60 * 60 * 1000; // "Play online" offers the last link again for this long
 
 const MAIN = ['fb', 'wg']; // fb = Stan (fire), wg = Lisa (water)
 const FRIENDS = ['fat', 'small', 'jump'];
@@ -30,11 +38,13 @@ const ALL_CHARS = [...MAIN, ...FRIENDS];
 
 const CHARS_EVERY_MS = 33;
 const WORLD_EVERY_MS = 50;
+const KEYFRAME_MS = 1000; // a world snapshot with every body; the others carry only the moving ones
 const INTRO_MS = 2000; // the level's own camera intro before physics starts
 const READY_TIMEOUT_MS = 15000;
 const CHAR_SNAP_M = 1.5; // metres (1 tile = 1 m)
 const BODY_SNAP_M = 0.6;
-const EXTRAPOLATE_MAX_S = 0.15;
+const STALE_INPUT_MS = 250; // the partner's characters stop when their stream is older than this
+const AWAY_OVERLAY_MS = 3000; // silences shorter than this show only in the HUD
 const ZERO = Object.freeze({ l: false, r: false, u: false });
 
 const HOST_ONLY = new Set(['setup', 'level', 'go', 'w', 'end', 'own']);
@@ -55,15 +65,25 @@ const S = {
   game: null,
   mods: null,
   lobby: null,
+  invites: null,
   link: null,
   role: null, // 'host' | 'guest'
   secret: null,
   token: null,
+  local: false, // guest: this browser hosts the invite in another tab (testing)
   hostChar: null,
   myMain: null,
   otherMain: null,
   inviteUrl: null,
+  reusedInvite: false,
   connected: false,
+  stalled: false, // connected, but nothing heard for a few seconds
+  awayTimer: null,
+  awayShown: false,
+  pausedForAway: null, // the level we paused because the partner was gone
+  txQ: 0, // numbers the c/w streams, which may arrive out of order
+  lastQ: {},
+  lastKeyframeAt: 0,
   seq: 0, // level session number; every start/restart bumps it
   owner: {}, // char id -> 'host' | 'guest'
   controlled: null, // char I am steering right now
@@ -113,8 +133,14 @@ function characterList() {
   ];
 }
 
+/** Game events: delivered once and in order, also after a dropped connection. */
 function send(msg) {
   return S.link ? S.link.send(msg) : false;
+}
+
+/** The c/w streams: the newest wins, a lost one is not sent again. */
+function sendFast(msg) {
+  return S.link ? S.link.sendFast(msg) : false;
 }
 
 function liveSession() {
@@ -148,76 +174,70 @@ function wrap(proto, name, fn) {
 
 // ---------------------------------------------------------------- session
 
-function saveSession() {
-  try {
-    sessionStorage.setItem(
-      SESSION_KEY,
-      JSON.stringify({ role: S.role, secret: S.secret, token: S.token, hostChar: S.hostChar, at: Date.now() }),
-    );
-  } catch {
-    /* storage blocked: no reload-resume, play still works */
-  }
-}
-
-function loadSession() {
-  try {
-    const s = JSON.parse(sessionStorage.getItem(SESSION_KEY));
-    if (
-      s &&
-      (s.role === 'host' || s.role === 'guest') &&
-      typeof s.secret === 'string' &&
-      Date.now() - s.at < SESSION_MAX_AGE_MS
-    )
-      return s;
-  } catch {
-    /* ignore */
-  }
-  return null;
-}
-
-function clearSession() {
-  try {
-    sessionStorage.removeItem(SESSION_KEY);
-  } catch {
-    /* ignore */
-  }
-}
-
 function startHost(hostChar, resume = null) {
   const invite = resume ? { secret: resume.secret } : createInvite();
   S.role = 'host';
   S.secret = invite.secret;
   S.token = resume ? resume.token : null;
+  S.local = false;
   S.hostChar = hostChar;
   S.myMain = hostChar;
   S.otherMain = other(hostChar);
   S.inviteUrl = inviteUrl(location.href, invite);
-  saveSession();
+  S.reusedInvite = !!resume;
+  S.invites.saveHost(S.secret, { char: hostChar, token: S.token });
+  claimInvite();
   openLink();
   showInvite();
 }
 
-function startGuest(secret, token = null, hostChar = null) {
+function startGuest(secret, { token = null, hostChar = null, local = false } = {}) {
   S.role = 'guest';
   S.secret = secret;
   S.token = token;
+  S.local = local;
   S.hostChar = hostChar;
   S.myMain = hostChar ? other(hostChar) : null;
   S.otherMain = hostChar;
-  saveSession();
+  S.inviteUrl = inviteUrl(location.href, { secret });
+  S.invites.saveGuest(secret, { token, hostChar });
+  claimInvite();
   openLink();
-  S.lobby.characters = characterList();
-  S.lobby.showJoining({ myCharId: S.myMain, onCancel: () => endSession() });
+  showJoining();
+}
+
+/** Opens an invite link: as its host if this browser created it (see invites.js), else as the guest. */
+async function openInvite(secret) {
+  resumeInvite(secret, await S.invites.resolveRole(secret));
+}
+
+function resumeInvite(secret, role) {
+  const host = S.invites.host(secret);
+  if (role === 'host' && host && MAIN.includes(host.char)) return startHost(host.char, { secret, token: host.token });
+  const guest = S.invites.guest(secret);
+  const hostChar = guest && MAIN.includes(guest.hostChar) ? guest.hostChar : null;
+  return startGuest(secret, { token: guest ? guest.token : null, hostChar, local: !!host });
+}
+
+/** This tab now plays the invite: other tabs of this browser step aside, and the link stays in the address bar. */
+function claimInvite() {
+  S.invites.claim(S.secret, S.role);
+  S.invites.watch(() => playingElsewhere());
+  showInviteInAddressBar(S.secret);
 }
 
 function openLink() {
   if (S.link) S.link.close();
   S.connected = false;
+  S.stalled = false;
+  S.lastQ = {};
   S.link = new PeerLink({
     appId: APP_ID,
     secret: S.secret,
     role: S.role,
     token: S.token,
+    local: S.local,
+    reliable: true,
     onMessage,
     onStatus,
   });
@@ -231,21 +251,40 @@ function openLink() {
 
 function showInvite() {
   S.lobby.characters = characterList();
-  S.lobby.showInvite({ url: S.inviteUrl, friendCharId: S.otherMain, onCancel: () => endSession() });
+  S.lobby.showInvite({
+    url: S.inviteUrl,
+    friendCharId: S.otherMain,
+    onCancel: () => endSession(),
+    onNewLink: S.reusedInvite
+      ? () => {
+          endSession();
+          chooseCharacter();
+        }
+      : null,
+  });
 }
 
-function endSession() {
+function showJoining() {
+  S.lobby.characters = characterList();
+  S.lobby.showJoining({ myCharId: S.myMain, onCancel: () => endSession() });
+}
+
+function chooseCharacter() {
+  S.lobby.characters = characterList();
+  S.lobby.showChooseCharacter({ onPick: (id) => startHost(id), onCancel: () => S.lobby.close() });
+}
+
+/** Stops playing online in this tab; the invite stays remembered. */
+function stopLink() {
   if (S.link) S.link.close();
   S.link = null;
   S.connected = false;
-  S.role = S.secret = S.token = S.hostChar = S.myMain = S.otherMain = null;
-  S.owner = {};
-  S.remote = {};
-  S.world = null;
-  S.controlled = S.otherControlled = S.pendingTake = null;
+  S.stalled = false;
+  S.awayShown = false;
+  S.pausedForAway = null;
+  clearTimeout(S.awayTimer);
   clearInterval(S.hudTimer);
-  clearSession();
-  S.lobby.close();
+  S.invites.unwatch();
   S.lobby.hideHud();
   S.lobby.banner(null);
   if (S.chat) {
@@ -255,44 +294,115 @@ function endSession() {
   if (S.game) S.game.gameConfig.canRevive = S.origCanRevive;
 }
 
+function endSession() {
+  stopLink();
+  S.invites.release();
+  clearInviteFromAddressBar();
+  S.role = S.secret = S.token = S.hostChar = S.myMain = S.otherMain = null;
+  S.local = false;
+  S.owner = {};
+  S.remote = {};
+  S.world = null;
+  S.controlled = S.otherControlled = S.pendingTake = null;
+  S.lobby.close();
+}
+
 function leaveOnline() {
   const lvl = onlineLevel();
   endSession();
   if (lvl) lvl.quit();
 }
 
+/** Another tab of this browser, or another device with this seat, plays this invite now. */
+function playingElsewhere() {
+  const { secret, role } = S;
+  const lvl = onlineLevel();
+  stopLink();
+  if (lvl) lvl.quit();
+  S.lobby.showError({
+    reason: 'replaced',
+    retryLabel: t('play_here'),
+    onRetry: () => resumeInvite(secret, role),
+    onClose: () => endSession(),
+  });
+}
+
 function onStatus(status, info = {}) {
-  if (status === 'connected') {
-    S.connected = true;
-    if (S.role === 'host') {
-      S.token = S.link.token;
-      saveSession();
-      send({ t: 'setup', hostChar: S.hostChar });
-      partnerReady(info.reconnect);
-    } else {
-      S.token = info.token || S.token;
-      saveSession(); // the host's setup message completes the handshake
-    }
-  } else if (status === 'away') {
-    S.connected = false;
-    partnerAway();
-  } else if (status === 'error') {
-    if (S.connected) return;
-    const canRetry = S.role === 'guest' && info.reason !== 'full' && info.reason !== 'version';
-    S.lobby.showError({
-      reason: info.reason,
-      onRetry: canRetry
-        ? () => {
-            openLink();
-            S.lobby.showJoining({ myCharId: S.myMain, onCancel: () => endSession() });
-          }
-        : null,
-      onClose: () => endSession(),
-    });
+  if (S.lobby.linkEvent(status, info)) return;
+  switch (status) {
+    case 'connected':
+      return onConnected(info);
+    case 'stalled':
+      S.stalled = true;
+      updateHud();
+      clearTimeout(S.awayTimer);
+      S.awayTimer = setTimeout(showAway, AWAY_OVERLAY_MS);
+      return undefined;
+    case 'live':
+      S.stalled = false;
+      clearTimeout(S.awayTimer);
+      return backFromAway();
+    case 'away':
+      S.connected = false;
+      S.stalled = false;
+      updateHud();
+      clearTimeout(S.awayTimer);
+      if (info.left) return showAway();
+      S.awayTimer = setTimeout(showAway, AWAY_OVERLAY_MS);
+      return undefined;
+    case 'error':
+      return onError(info);
+    default:
+      return undefined;
   }
 }
 
-function partnerReady(reconnect) {
+function onConnected(info) {
+  S.connected = true;
+  S.stalled = false;
+  S.lastQ = {};
+  clearTimeout(S.awayTimer);
+  if (S.role === 'host') {
+    S.token = S.link.token;
+    S.invites.saveHost(S.secret, { char: S.hostChar, token: S.token });
+  } else {
+    S.token = info.token || S.token;
+    S.invites.saveGuest(S.secret, { token: S.token, hostChar: S.hostChar });
+  }
+  // Both pages kept running: nothing was lost, carry on where we are.
+  if (info.resumed) return backFromAway();
+  // A new pairing (a page was opened again): start-of-level handshakes from before don't count.
+  unpauseForAway();
+  S.pendingGo = -1;
+  S.guestReadySeq = -1;
+  if (S.role !== 'host') return undefined; // the host's setup message completes the handshake
+  send({ t: 'setup', hostChar: S.hostChar });
+  return partnerReady();
+}
+
+function onError(info) {
+  if (info.reason === 'replaced') return playingElsewhere();
+  if (S.connected) return undefined;
+  const reason = info.reason;
+  let onRetry = null;
+  if (reason === 'version') onRetry = () => location.reload();
+  else if (reason === 'network')
+    onRetry = () => {
+      openLink();
+      if (S.role === 'host') showInvite();
+      else showJoining();
+    };
+  // 'full' keeps trying by itself: the game starts if the seat frees up
+  return S.lobby.showError({
+    reason,
+    retryLabel: reason === 'version' ? t('reload') : null,
+    onRetry,
+    onClose: () => endSession(),
+  });
+}
+
+function partnerReady() {
+  S.awayShown = false;
   S.lobby.characters = characterList();
   S.lobby.showConnected(S.myMain);
   S.lobby.showHud({ myCharId: S.myMain, onLeave: leaveOnline, onSwitch: () => cycleControl(), onChat: () => S.chat.toggle() });
@@ -300,31 +410,67 @@ function partnerReady(reconnect) {
   updateHud();
   updateBanner();
   if (S.role !== 'host') return;
-  // Bring the guest to where the host is.
+  // Bring the guest to where the host is. (A guest that was in a level with an
+  // earlier host page goes back to the map; one that just joined isn't in a level.)
   const g = S.game;
   if (g.state.current === 'level' && g.level && g.level.levelData) hostStartLevel(g.level.levelData);
-  else if (g.state.current === 'endGame' && S.lastLevelData) send({ t: 'menu' });
-  else if (reconnect) send({ t: 'menu' });
+  else send({ t: 'menu' });
 }
 
-function partnerAway() {
-  S.lobby.setHudPing(null, 'away');
-  const lvl = onlineLevel();
-  if (lvl && !S.game.paused && !lvl.ended && !lvl._net.hold) {
-    S.applyingRemote = true;
-    try {
-      lvl.togglePause();
-    } finally {
-      S.applyingRemote = false;
-    }
-  }
+/** The partner has been silent or gone for a few seconds: pause and say so. */
+function showAway() {
+  if (!S.link || (S.connected && !S.stalled)) return;
+  pauseForAway();
+  S.awayShown = true;
   S.lobby.showAway({ onLeave: leaveOnline });
+}
+
+/** The partner is back and the game state is intact. */
+function backFromAway() {
+  unpauseForAway();
+  if (S.awayShown) {
+    S.awayShown = false;
+    S.lobby.close();
+    S.lobby.toast(t('reconnected'));
+  }
+  updateHud();
+}
+
+function pauseForAway() {
+  const lvl = onlineLevel();
+  if (!lvl || S.game.paused || lvl.ended || lvl._net.hold) return;
+  S.applyingRemote = true;
+  try {
+    lvl.togglePause();
+  } finally {
+    S.applyingRemote = false;
+  }
+  S.pausedForAway = lvl;
+}
+
+function unpauseForAway() {
+  const lvl = S.pausedForAway;
+  S.pausedForAway = null;
+  if (!lvl || lvl !== onlineLevel() || !S.game.paused || lvl.ended) return;
+  S.applyingRemote = true;
+  try {
+    lvl.togglePause();
+  } finally {
+    S.applyingRemote = false;
+  }
 }
 
 function updateHud() {
   if (!S.link) return;
   const rtt = S.link.rtt;
-  S.lobby.setHudPing(S.connected ? rtt : null, !S.connected ? 'away' : rtt > 200 ? 'slow' : 'ok');
+  const state = !S.connected ? 'away' : S.stalled ? 'stalled' : rtt > 200 ? 'slow' : 'ok';
+  S.lobby.setHudPing(rtt, state);
+}
+
+/** The partner's one-way delay in seconds, for leading their updates. */
+function oneWayS() {
+  const rtt = S.link && S.link.rtt;
+  return rtt == null ? 0.05 : Math.min(0.3, rtt / 2000);
 }
 
 function updateBanner() {
@@ -370,6 +516,7 @@ function valid(m) {
     case 'c':
       return (
         isSeq(m.s) &&
+        isInt(m.q) &&
         (m.k === null || isChar(m.k)) &&
         Array.isArray(m.ch) &&
         m.ch.length <= ALL_CHARS.length &&
@@ -380,9 +527,10 @@ function valid(m) {
     case 'w':
       return (
         isSeq(m.s) &&
+        isInt(m.q) &&
         Array.isArray(m.b) &&
         m.b.length <= 300 &&
-        m.b.every((e) => Array.isArray(e) && e.length === 6 && e.every(isFiniteNumber)) &&
+        m.b.every((e) => Array.isArray(e) && e.length === 7 && isInt(e[0]) && e[0] >= 0 && e.every(isFiniteNumber)) &&
         Array.isArray(m.st) &&
         m.st.every((v) => v === null || isFiniteNumber(v)) &&
         Array.isArray(m.lq) &&
@@ -403,12 +551,11 @@ function onMessage(m) {
 
   switch (m.t) {
     case 'setup': {
-      const first = S.hostChar === null || !S.myMain;
       S.hostChar = m.hostChar;
       S.myMain = other(m.hostChar);
       S.otherMain = m.hostChar;
-      saveSession();
-      partnerReady(!first);
+      S.invites.saveGuest(S.secret, { token: S.token, hostChar: S.hostChar });
+      partnerReady();
       break;
     }
     case 'level': {
@@ -501,6 +648,8 @@ function onMessage(m) {
       }
       break;
     case 'c': {
+      if (m.q <= (S.lastQ.c || 0)) return; // overtaken by a newer one
+      S.lastQ.c = m.q;
       const now = performance.now();
       for (const [id, x, y, vx, vy, f] of m.ch) {
         if (isMine(id)) continue;
@@ -510,7 +659,12 @@ function onMessage(m) {
       break;
     }
     case 'w':
-      if (sameLevel(m.s)) S.world = m;
+      if (m.q <= (S.lastQ.w || 0)) return;
+      S.lastQ.w = m.q;
+      if (sameLevel(m.s)) {
+        m.at = performance.now();
+        S.world = m;
+      }
       break;
     case 'say': {
       const now = performance.now();
@@ -723,6 +877,11 @@ function correctBody(body, x, y, angle, vx, vy, w, posBlend, velBlend, snapAt) {
   const dx = x - p.x;
   const dy = y - p.y;
   const a = angle == null ? body.GetAngle() : angle;
+  const v0 = body.GetLinearVelocity();
+  // already there: leave it be (and asleep, if it is)
+  if (Math.abs(dx) < 1e-3 && Math.abs(dy) < 1e-3 && Math.abs(a - body.GetAngle()) < 1e-3) {
+    if (Math.abs(v0.x - vx) < 1e-2 && Math.abs(v0.y - vy) < 1e-2) return;
+  }
   if (Math.hypot(dx, dy) > snapAt) {
     body.SetTransformXYRadians(x, y, a);
     body.SetLinearVelocity(new B2.b2Vec2(vx, vy));
@@ -737,15 +896,20 @@ function correctBody(body, x, y, angle, vx, vy, w, posBlend, velBlend, snapAt) {
   body.SetAwake(true);
 }
 
-function buildWorld(level) {
+/** World snapshot (host). Bodies at rest are left out except in a keyframe (`full`). */
+function buildWorld(level, full) {
+  const b = [];
+  worldBodies(level).forEach((body, i) => {
+    if (!full && !body.IsAwake()) return;
+    const p = body.GetPosition();
+    const v = body.GetLinearVelocity();
+    b.push([i, r3(p.x), r3(p.y), r3(body.GetAngle()), r3(v.x), r3(v.y), r3(body.GetAngularVelocity())]);
+  });
   return {
     t: 'w',
     s: level._net.seq,
-    b: worldBodies(level).map((b) => {
-      const p = b.GetPosition();
-      const v = b.GetLinearVelocity();
-      return [r3(p.x), r3(p.y), r3(b.GetAngle()), r3(v.x), r3(v.y), r3(b.GetAngularVelocity())];
-    }),
+    q: ++S.txQ,
+    b,
     st: (level.objects || []).map((o) => (typeof o.state === 'number' && Number.isFinite(o.state) ? r3(o.state) : null)),
     lq: liquids(level).map((l) => (l.frozen ? 1 : 0)),
     dm: (level.diamonds || []).map((d) => (d.data.alive ? 1 : 0)),
@@ -753,12 +917,37 @@ function buildWorld(level) {
   };
 }
 
-function applyWorld(level, w) {
+/** Box2D bodies of the characters this browser moves. */
+function myCharBodies(level) {
+  const set = new Set();
+  for (const c of chars(level)) if (isMine(c.data.char) && c.body && c.body.data) set.add(c.body.data);
+  return set;
+}
+
+function touchesAny(body, others) {
+  for (let e = body.GetContactList(); e; e = e.next) {
+    if (others.has(e.other) && e.contact.IsTouching()) return true;
+  }
+  return false;
+}
+
+/** Guest: moves the world toward the host's snapshot, `lead` seconds ahead (it is that old). */
+function applyWorld(level, w, lead) {
   const bodies = worldBodies(level);
-  const n = Math.min(bodies.length, w.b.length);
-  for (let i = 0; i < n; i++) {
-    const [x, y, a, vx, vy, av] = w.b[i];
-    correctBody(bodies[i], x, y, a, vx, vy, av, 0.5, 1, BODY_SNAP_M);
+  const mine = myCharBodies(level);
+  for (const [i, x, y, a, vx, vy, av] of w.b) {
+    const body = bodies[i];
+    if (!body) continue;
+    const tx = x + vx * lead;
+    const ty = y + vy * lead;
+    // A box my character pushes or a platform it stands on: my own physics is ahead
+    // of the host's picture of it, which is a round trip old. Pulling it back would
+    // make it shudder, so only a big difference is corrected.
+    if (touchesAny(body, mine)) {
+      const p = body.GetPosition();
+      if (Math.hypot(tx - p.x, ty - p.y) < BODY_SNAP_M) continue;
+    }
+    correctBody(body, tx, ty, a + av * lead, vx, vy, av, 0.5, 1, BODY_SNAP_M);
   }
   (level.objects || []).forEach((o, i) => {
     const v = w.st[i];
@@ -805,11 +994,13 @@ function release(level) {
 function tick(level) {
   const net = level._net;
   const now = performance.now();
+  const live = S.connected && !S.stalled;
+  const oneWay = oneWayS();
 
-  // 1. synchronized start
+  // 1. synchronized start (not while the partner is unreachable: they'd miss it)
   if (net.hold && now >= net.introAt) {
     if (S.role === 'host') {
-      if (S.guestReadySeq === net.seq || now >= net.introAt + READY_TIMEOUT_MS) {
+      if (live && (S.guestReadySeq === net.seq || now >= net.introAt + READY_TIMEOUT_MS)) {
         send({ t: 'go', s: net.seq });
         release(level);
       }
@@ -818,7 +1009,9 @@ function tick(level) {
     }
   }
 
-  // 2. inputs for every character
+  // 2. inputs for every character. The partner's only while their stream keeps
+  //    coming: when it stops, their characters stop instead of running on.
+  const fresh = (r) => r && r.s === net.seq && live && now - r.at < STALE_INPUT_MS;
   const local = readLocalInput(level);
   for (const ch of chars(level)) {
     const c = ch.cursors;
@@ -826,28 +1019,30 @@ function tick(level) {
     const id = ch.data.char;
     let src = ZERO;
     if (isMine(id)) src = id === S.controlled ? local : ZERO;
-    else if (S.remote[id] && S.remote[id].s === net.seq) src = S.remote[id];
+    else if (fresh(S.remote[id])) src = S.remote[id];
     c.left.isDown = !!src.l;
     c.right.isDown = !!src.r;
     c.up.isDown = !!src.u;
     c.active = c.left.isDown || c.right.isDown || c.up.isDown;
   }
 
-  // 3. ease the other player's characters toward their stream
+  // 3. ease the other player's characters toward where their stream puts them
+  //    now: it shows them one-way delay ago, plus the time since it arrived
+  const reach = Math.min(0.3, Math.max(0.1, oneWay + CHARS_EVERY_MS / 1000));
   for (const ch of chars(level)) {
     const id = ch.data.char;
     if (isMine(id) || ch.dying) continue;
     const r = S.remote[id];
     const body = ch.body && ch.body.data;
-    if (!r || r.s !== net.seq || !body) continue;
-    const age = Math.min(EXTRAPOLATE_MAX_S, (now - r.at) / 1000);
+    if (!fresh(r) || !body) continue;
+    const age = Math.min(reach, oneWay + (now - r.at) / 1000);
     correctBody(body, r.x + r.vx * age, r.y + r.vy * age, null, r.vx, r.vy, null, 0.25, 0.2, CHAR_SNAP_M);
   }
 
   // 4. guest: apply the newest host snapshot once
   if (S.role === 'guest' && S.world && S.world.s === net.seq && !S.world.applied) {
     S.world.applied = true;
-    applyWorld(level, S.world);
+    applyWorld(level, S.world, Math.min(0.3, oneWay + (now - S.world.at) / 1000));
   }
 
   // 5. stream
@@ -864,11 +1059,13 @@ function tick(level) {
       const inp = id === S.controlled ? local : ZERO;
       ch.push([id, r3(p.x), r3(p.y), r3(v.x), r3(v.y), (inp.l ? 1 : 0) | (inp.r ? 2 : 0) | (inp.u ? 4 : 0)]);
     }
-    send({ t: 'c', s: net.seq, k: S.controlled, ch });
+    sendFast({ t: 'c', s: net.seq, q: ++S.txQ, k: S.controlled, ch });
   }
   if (S.role === 'host' && now - S.lastWorldAt >= WORLD_EVERY_MS) {
     S.lastWorldAt = now;
-    send(buildWorld(level));
+    const full = now - S.lastKeyframeAt >= KEYFRAME_MS;
+    if (full) S.lastKeyframeAt = now;
+    sendFast(buildWorld(level, full));
   }
 }
 
@@ -1136,12 +1333,23 @@ function watchMenu() {
 
 function onPlayOnline() {
   if (S.link) {
-    if (S.role === 'host' && !S.connected) showInvite();
-    else if (S.connected) S.lobby.toast(t('connected'));
+    if (S.connected) S.lobby.toast(t('connected'));
+    else if (S.role === 'host') showInvite();
+    else showJoining();
     return;
   }
-  S.lobby.characters = characterList();
-  S.lobby.showChooseCharacter({ onPick: (id) => startHost(id), onCancel: () => S.lobby.close() });
+  // The link sent a while ago still works: offer it again ("New link" for another).
+  const recent = S.invites.newestHost(REUSE_INVITE_MS);
+  if (recent && MAIN.includes(recent.char)) startHost(recent.char, recent);
+  else chooseCharacter();
+}
+
+/** A different invite pasted into the address bar of this tab. */
+function onHashChange() {
+  const invite = parseInvite(location.hash);
+  if (!invite || invite.secret === S.secret) return;
+  if (S.link) leaveOnline();
+  openInvite(invite.secret);
 }
 
 // ---------------------------------------------------------------- boot
@@ -1183,6 +1391,7 @@ function init(game) {
     Liquid: window.Devices.Liquid,
   };
   S.origCanRevive = game.gameConfig ? !!game.gameConfig.canRevive : true;
+  S.invites = new InviteStore(APP_ID);
   S.lobby = new Lobby({ getLang, characters: characterList() });
   S.chat = new Chat({
     root: S.lobby.root,
@@ -1225,21 +1434,36 @@ function init(game) {
     get controlled() {
       return S.controlled;
     },
+    get stalled() {
+      return S.stalled;
+    },
+    get paused() {
+      return !!(S.game && S.game.paused);
+    },
+    /** The connection: round trip, status, resumes, and drop() to break it (tests). */
+    get link() {
+      const l = S.link;
+      return (
+        l && {
+          rtt: l.rtt,
+          status: l.status,
+          stalled: l.stalled,
+          resumes: l.resumes,
+          fast: l.fastOpen,
+          drop: () => l.debugDrop(),
+        }
+      );
+    },
     /** Whether this browser moves character `id` (always true offline). */
     owns(id) {
       return !liveSession() || !(id in S.owner) || S.owner[id] === S.role;
     },
   };
 
+  // An invite in the address bar: a friend's link, or ours after a reload or a reopened tab.
   const invite = parseInvite(location.hash);
-  if (invite) {
-    history.replaceState(null, '', location.pathname + location.search);
-    startGuest(invite.secret);
-    return;
-  }
-  const saved = loadSession();
-  if (saved && saved.role === 'host' && MAIN.includes(saved.hostChar)) startHost(saved.hostChar, saved);
-  else if (saved && saved.role === 'guest') startGuest(saved.secret, saved.token, MAIN.includes(saved.hostChar) ? saved.hostChar : null);
+  if (invite) openInvite(invite.secret);
+  window.addEventListener('hashchange', onHashChange);
 }
 
 function gameReady() {

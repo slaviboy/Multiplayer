@@ -171,7 +171,7 @@ test('online: a phone joins through the invite link, both play the same match, c
     // --- guest: a phone opens the link, picks a player, says ready
     const guest = await openPage(await browser.newContext({ ...devices['Pixel 7 landscape'] }), link);
     await Promise.all([host, guest].map((p) => p.waitForFunction(() => window.__football.online.connected, null, { timeout: 90000 })));
-    assert.equal(await guest.evaluate(() => location.hash), '', 'secret removed from the address bar');
+    assert.equal(await guest.evaluate(() => location.hash), new URL(link).hash, 'the invite stays in the address bar');
     await waitScreen(guest, 'select');
     await guest.evaluate(() => (window.__football.testScore = [3, 0]));
     await guest.tap('.fb-head[data-head="lamio-yamaro"]');

@@ -48,6 +48,11 @@ Every second both sides hash the match state (bodies, score, clock) and compare;
 Anything new that changes the match from outside a tick (a timer, a tween with a
 callback, a UI button acting on the match) breaks this.
 
+While the partner is silent the match waits ("Reconnecting…"); after a reconnect
+each side asks for the inputs it missed. A reload, or opening the link again after
+closing the tab, gets the same seat back (the invite stays in the address bar; see
+`shared/online/invites.js`), and both go back to the team screen.
+
 Tests: `tests/unit/basketball.test.mjs` (maths and lockstep buffer) and
 `tests/e2e/basketball.test.mjs` (a desktop host and a phone guest play two short
 matches over a real link, with lag, and must never desync).

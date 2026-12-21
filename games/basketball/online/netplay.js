@@ -24,12 +24,12 @@ import { createInvite, inviteUrl, parseInvite, isInt, isShortString } from '../.
 import { PeerLink } from '../../../shared/online/peer-link.js';
 import { Lobby, translate } from '../../../shared/online/lobby.js';
 import { Chat } from '../../../shared/online/chat.js';
+import { InviteStore, clearInviteFromAddressBar, showInviteInAddressBar } from '../../../shared/online/invites.js';
 import { Lockstep, decodeInput, encodeInput, MAX_INPUT } from './lockstep.js';
 import { deterministic, seededRandom } from './detmath.js';
 
 const APP_ID = 'basketball';
-const SESSION_KEY = 'basketball:online';
-const SESSION_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+const REUSE_INVITE_MS = 2 * 60 * 60 * 1000; // "Play online" offers the last link again for this long
 const HASH_EVERY = 40; // ticks (one second)
 const MAX_OWED = 8; // ticks of catch-up after a wait
 const MAX_PER_FRAME = 6;
@@ -46,12 +46,16 @@ const S = {
   mods: null,
   lobby: null,
   chat: null,
+  invites: null,
   link: null,
   role: null, // 'host' | 'guest'
   secret: null,
   token: null,
+  local: false, // guest: this browser hosts the invite in another tab (testing)
   inviteUrl: null,
+  reusedInvite: false,
   connected: false,
+  stalled: false, // connected, but nothing heard for a few seconds
   wantSelect: false, // go to the team screen as soon as the menu is up
   match: null, // the running lockstep match
   matchNo: 0,
@@ -116,57 +120,86 @@ function goState(name) {
 
 // ---------------------------------------------------------------- session
 
-function saveSession() {
-  try {
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ role: S.role, secret: S.secret, token: S.token, at: Date.now() }));
-  } catch {
-    /* storage blocked: no reload-resume */
-  }
-}
-
-function loadSession() {
-  try {
-    const s = JSON.parse(sessionStorage.getItem(SESSION_KEY));
-    if (s && (s.role === 'host' || s.role === 'guest') && typeof s.secret === 'string' && Date.now() - s.at < SESSION_MAX_AGE_MS) return s;
-  } catch {
-    /* none */
-  }
-  return null;
-}
-
-function clearSession() {
-  try {
-    sessionStorage.removeItem(SESSION_KEY);
-  } catch {
-    /* ignore */
-  }
-}
-
 function startHost(resume = null) {
   const invite = resume ? { secret: resume.secret } : createInvite();
   S.role = 'host';
   S.secret = invite.secret;
   S.token = resume ? resume.token : null;
+  S.local = false;
   S.inviteUrl = inviteUrl(location.href, invite);
-  saveSession();
+  S.reusedInvite = !!resume;
+  S.invites.saveHost(S.secret, { token: S.token });
+  claimInvite();
   openLink();
-  S.lobby.showInvite({ url: S.inviteUrl, friendCharId: 'p2', onCancel: () => endSession() });
+  showInvite();
 }
 
-function startGuest(secret, token = null) {
+function showInvite() {
+  S.lobby.characters = characters();
+  S.lobby.showInvite({
+    url: S.inviteUrl,
+    friendCharId: 'p2',
+    onCancel: () => endSession(),
+    onNewLink: S.reusedInvite
+      ? () => {
+          endSession();
+          startHost();
+        }
+      : null,
+  });
+}
+
+/** `local`: this browser hosts the invite in another tab (testing). */
+function startGuest(secret, token = null, local = false) {
   S.role = 'guest';
   S.secret = secret;
   S.token = token;
-  saveSession();
+  S.local = local;
+  S.inviteUrl = inviteUrl(location.href, { secret });
+  S.invites.saveGuest(secret, { token });
+  claimInvite();
   openLink();
+  showJoining();
+}
+
+function showJoining() {
+  S.lobby.characters = characters();
   S.lobby.showJoining({ myCharId: 'p2', onCancel: () => endSession() });
+}
+
+/** Opens an invite link: as its host if this browser created it (shared/online/invites.js), else as the guest. */
+async function openInvite(secret) {
+  resumeInvite(secret, await S.invites.resolveRole(secret));
+}
+
+function resumeInvite(secret, role) {
+  const host = S.invites.host(secret);
+  if (role === 'host' && host) return startHost({ secret, token: host.token });
+  const guest = S.invites.guest(secret);
+  return startGuest(secret, guest ? guest.token : null, !!host);
+}
+
+/** This tab now plays the invite: other tabs of this browser step aside, and the link stays in the address bar. */
+function claimInvite() {
+  S.invites.claim(S.secret, S.role);
+  S.invites.watch(() => playingElsewhere());
+  showInviteInAddressBar(S.secret);
 }
 
 function openLink() {
   if (S.link) S.link.close();
   S.connected = false;
+  S.stalled = false;
   const receive = (m) => (S.lag ? setTimeout(() => onMessage(m), S.lag) : onMessage(m));
-  S.link = new PeerLink({ appId: APP_ID, secret: S.secret, role: S.role, token: S.token, onMessage: receive, onStatus });
+  S.link = new PeerLink({
+    appId: APP_ID,
+    secret: S.secret,
+    role: S.role,
+    token: S.token,
+    local: S.local,
+    onMessage: receive,
+    onStatus,
+  });
   S.link.start().catch((err) => {
     console.error('[online] could not start', err);
     onStatus('error', { reason: 'network' });
@@ -175,22 +208,31 @@ function openLink() {
   S.hudTimer = setInterval(updateHud, 1000);
 }
 
-function endSession() {
+/** Stops playing online in this tab; the invite stays remembered. */
+function stopLink() {
   if (S.link) S.link.close();
   S.link = null;
   S.connected = false;
-  S.role = S.secret = S.token = null;
+  S.stalled = false;
   S.match = null;
   finishFades(); // a fade timed in ticks would never end once the ticks are the game's own again
   S.pendingStart = null;
   S.wantSelect = false;
   clearInterval(S.hudTimer);
-  clearSession();
+  S.invites.unwatch();
   S.lobby.close();
   S.lobby.hideHud();
   S.lobby.banner(null);
   S.chat.clear();
   S.chat.setEnabled(false);
+}
+
+function endSession() {
+  stopLink();
+  S.invites.release();
+  clearInviteFromAddressBar();
+  S.role = S.secret = S.token = null;
+  S.local = false;
 }
 
 function leaveOnline() {
@@ -199,16 +241,42 @@ function leaveOnline() {
   if (inMatch || current() === 'randomstate' || current() === 'postmatchstate') goState('menu');
 }
 
+/** Another tab of this browser, or another device with this seat, plays this invite now. */
+function playingElsewhere() {
+  const { secret, role } = S;
+  const inMatch = current() === 'gameplay';
+  stopLink();
+  if (inMatch || current() === 'randomstate' || current() === 'postmatchstate') goState('menu');
+  S.lobby.showError({
+    reason: 'replaced',
+    retryLabel: t('play_here'),
+    onRetry: () => resumeInvite(secret, role),
+    onClose: () => endSession(),
+  });
+}
+
 function send(msg) {
   return S.link ? S.link.send(msg) : false;
 }
 
 function onStatus(status, info = {}) {
+  if (S.lobby.linkEvent(status, info)) return;
+  if (status === 'stalled' || status === 'live') {
+    // the lockstep match waits by itself for the missing inputs
+    S.stalled = status === 'stalled';
+    updateHud();
+    return;
+  }
   if (status === 'connected') {
     S.connected = true;
-    if (S.role === 'host') S.token = S.link.token;
-    else S.token = info.token || S.token;
-    saveSession();
+    S.stalled = false;
+    if (S.role === 'host') {
+      S.token = S.link.token;
+      S.invites.saveHost(S.secret, { token: S.token });
+    } else {
+      S.token = info.token || S.token;
+      S.invites.saveGuest(S.secret, { token: S.token });
+    }
     S.lobby.characters = characters();
     S.lobby.showConnected(SIDES[me()]);
     S.lobby.showHud({ myCharId: SIDES[me()], onLeave: leaveOnline, onChat: () => S.chat.toggle() });
@@ -226,18 +294,22 @@ function onStatus(status, info = {}) {
     S.connected = false;
     S.lobby.showAway({ onLeave: leaveOnline });
   } else if (status === 'error') {
+    if (info.reason === 'replaced') {
+      playingElsewhere();
+      return;
+    }
     if (S.connected) return;
-    const canRetry = S.role === 'guest' && info.reason !== 'full' && info.reason !== 'version';
-    S.lobby.showError({
-      reason: info.reason,
-      onRetry: canRetry
-        ? () => {
-            openLink();
-            S.lobby.showJoining({ myCharId: 'p2', onCancel: () => endSession() });
-          }
-        : null,
-      onClose: () => endSession(),
-    });
+    const reason = info.reason;
+    let onRetry = null;
+    if (reason === 'version') onRetry = () => location.reload();
+    else if (reason === 'network')
+      onRetry = () => {
+        openLink();
+        if (S.role === 'host') showInvite();
+        else showJoining();
+      };
+    // "full" keeps trying by itself: the match starts if the seat frees up
+    S.lobby.showError({ reason, retryLabel: reason === 'version' ? t('reload') : null, onRetry, onClose: () => endSession() });
   }
 }
 
@@ -245,7 +317,8 @@ function updateHud() {
   placeHud();
   if (!S.link) return;
   const rtt = S.link.rtt;
-  S.lobby.setHudPing(S.connected ? rtt : null, !S.connected ? 'away' : rtt > 200 ? 'slow' : 'ok');
+  const state = !S.connected ? 'away' : S.stalled ? 'stalled' : rtt > 200 ? 'slow' : 'ok';
+  S.lobby.setHudPing(rtt, state);
 }
 
 function characters() {
@@ -856,15 +929,15 @@ function addOnlineButton(menu) {
 
 function onPlayOnline() {
   if (S.link) {
-    if (S.role === 'host' && !S.connected) S.lobby.showInvite({ url: S.inviteUrl, friendCharId: 'p2', onCancel: () => endSession() });
-    else if (S.connected) {
+    if (S.connected) {
       S.wantSelect = true;
       toSelectIfReady();
-    }
+    } else if (S.role === 'host') showInvite();
+    else showJoining();
     return;
   }
-  S.lobby.characters = characters();
-  startHost();
+  // the link sent a while ago still works: offer it again ("New link" for another)
+  startHost(S.invites.newestHost(REUSE_INVITE_MS));
 }
 
 function patchStateChanges() {
@@ -958,6 +1031,7 @@ function init(game) {
   sampler = Object.create(S.mods.PlayerControllerGeneral.prototype);
   sampler.input = S.mods.Input.instance;
 
+  S.invites = new InviteStore(APP_ID);
   S.lobby = new Lobby({ getLang: lang, characters: characters() });
   S.chat = new Chat({
     root: S.lobby.root,
@@ -1028,17 +1102,9 @@ function init(game) {
     },
   };
 
+  // An invite in the address bar: a friend's link, or ours after a reload or a reopened tab.
   const invite = parseInvite(location.hash);
-  if (invite) {
-    history.replaceState(null, '', location.pathname + location.search);
-    startGuest(invite.secret);
-    return;
-  }
-  const saved = loadSession();
-  if (saved && saved.role === 'host') {
-    S.lobby.characters = characters();
-    startHost(saved);
-  } else if (saved && saved.role === 'guest') startGuest(saved.secret, saved.token);
+  if (invite) openInvite(invite.secret);
 }
 
 (function waitForGame() {

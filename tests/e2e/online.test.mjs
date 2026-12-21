@@ -46,7 +46,8 @@ test('host shares a link, guest joins as the other character, and play stays in 
     ]);
     assert.equal(await host.evaluate(() => window.__online.myMain), 'fb');
     assert.equal(await guest.evaluate(() => window.__online.myMain), 'wg', 'guest automatically gets Lisa');
-    assert.equal(await guest.evaluate(() => location.hash), '', 'secret removed from the address bar');
+    assert.equal(await guest.evaluate(() => location.hash), new URL(link).hash, 'the invite stays in the address bar');
+    assert.equal(await host.evaluate(() => location.hash), new URL(link).hash, 'for the host too (reload, reopened tab)');
 
     // --- host picks a level; guest follows
     await host.evaluate(() => {

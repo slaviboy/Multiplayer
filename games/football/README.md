@@ -59,8 +59,11 @@ opens it, chooses, and presses Ready; the host's pitch and match length are used
 The browsers connect directly over WebRTC (signalling through public Nostr relays,
 `shared/online/`). Both run the same simulation in lockstep and send each other
 only the keys pressed, a few ticks ahead to hide the delay; every second they
-compare a hash of the match. A reload resumes the session; the match in progress
-is abandoned. Chat appears as bubbles over the players' heads.
+compare a hash of the match. While the friend is silent the match waits ("Reconnecting…")
+and goes on when the keys arrive again. A reload, or opening the link again after
+closing the tab, gets the same seat back (the invite stays in the address bar; see
+`shared/online/invites.js`); the match in progress is then abandoned. Chat appears
+as bubbles over the players' heads.
 
 ## Assets
 

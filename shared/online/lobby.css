@@ -206,6 +206,17 @@
   justify-content: flex-start;
 }
 
+/* Advice under a status line: keep the page open, try Wi-Fi… */
+.ol-hint {
+  margin: 10px 0 0;
+  padding-left: 10px;
+  border-left: 3px solid var(--ol-gold);
+  color: var(--ol-muted);
+  font-size: 14px;
+  line-height: 1.4;
+  text-align: left;
+}
+
 .ol-spinner {
   width: 18px;
   height: 18px;
@@ -253,6 +264,17 @@
 
 .ol-hud[data-state='away'] .ol-dot {
   background: var(--ol-bad);
+}
+
+.ol-hud[data-state='stalled'] .ol-dot {
+  background: var(--ol-warn);
+  animation: ol-blink 1s ease-in-out infinite;
+}
+
+@keyframes ol-blink {
+  50% {
+    opacity: 0.25;
+  }
 }
 
 .ol-hud-ping {
@@ -337,6 +359,11 @@
 
   .ol-hud-label {
     display: none;
+  }
+
+  .ol-hud[data-state='stalled'] .ol-hud-label,
+  .ol-hud[data-state='away'] .ol-hud-label {
+    display: inline;
   }
 }
 
